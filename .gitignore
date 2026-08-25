@@ -1,0 +1,25 @@
+# Cluster credentials - never commit these
+*.kubeconfig
+kubeconfig
+.kube/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.env
+.env.*
+secrets.yaml
+*-secret.yaml
+
+# Azure / cloud CLI state
+.azure/
+azure.json
+
+# OS / editor noise
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+*~

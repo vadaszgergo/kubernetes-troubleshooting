@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Kubernetes troubleshooting lab runner.
+#   lab list                 show all scenarios
+#   lab start  <id>          deploy the broken manifest
+#   lab status <id>          pods / endpoints / recent warning events
+#   lab check  <id>          run the success test
+#   lab reset  <id>          delete and redeploy (back to fully broken)
+#   lab solve  <id>          apply the known-good manifest (gives it away)
+#   lab stop   <id>          delete the namespace
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# No kubeconfig discovery on purpose: this uses whatever context your kubectl is
+# already pointed at, exactly like running the kubectl commands by hand. Set
+# KUBECONFIG or run `kubectl config use-context` first if that is not the
+# cluster you want.
+
+die() { echo "error: $*" >&2; exit 1; }
+
+context() { kubectl config current-context 2>/dev/null || echo "<none>"; }
+
+confirm() {  # $1 = what is about to happen; skipped when LAB_ASSUME_YES=1
+  [[ "${LAB_ASSUME_YES:-0}" == 1 ]] && return 0
+  local reply
+  read -r -p "$1 on context '$(context)'. Continue? [y/N] " reply
+  [[ "$reply" =~ ^[Yy]$ ]] || die "aborted"
+}
+
+resolve() {
+  [[ -n "${1:-}" ]] || die "no scenario given (try: lab list)"
+  local hits=("$REPO"/scenarios/"$1"*/)
+  [[ -d "${hits[0]}" ]] || die "no scenario matching '$1'"
+  (( ${#hits[@]} == 1 )) || die "'$1' is ambiguous: ${hits[*]}"
+  SCENARIO="$(basename "${hits[0]}")"
+  # shellcheck disable=SC1090
+  source "$REPO/scenarios/$SCENARIO/meta.env"
+}
+
+cmd_list() {
+  printf '%-22s %4s %-6s %s\n' ID DIFF FAULTS TITLE
+  for d in "$REPO"/scenarios/[0-9]*/; do
+    ( source "$d/meta.env"
+      printf '%-22s %4s %-6s %s\n' "$(basename "$d")" "$DIFFICULTY" "$FAULTS" "$TITLE" )
+  done
+}
+
+cmd_start() {
+  resolve "$1"
+  echo "context: $(context)"
+  local pre="$REPO/scenarios/$SCENARIO/preflight.sh"
+  if [[ -x "$pre" ]]; then
+    "$pre" || die "preflight failed for $SCENARIO - not deploying"
+  fi
+  kubectl apply -f "$REPO/scenarios/$SCENARIO/manifest.yaml"
+  echo
+  echo "$SCENARIO deployed with $FAULTS planted fault(s) in namespace '$NAMESPACE'."
+  echo "Goal: 'lab check $SCENARIO' prints the expected output and all pods are Ready."
+  echo "Brief: $REPO/scenarios/$SCENARIO/README.md"
+}
+
+cmd_status() {
+  resolve "$1"
+  kubectl -n "$NAMESPACE" get pods -o wide
+  echo; kubectl -n "$NAMESPACE" get svc,endpoints 2>/dev/null | grep -v '^Warning'
+  echo; echo "recent warnings:"
+  kubectl -n "$NAMESPACE" get events --field-selector type=Warning \
+    --sort-by=.lastTimestamp 2>/dev/null | tail -8
+}
+
+cmd_check() {
+  resolve "$1"
+  # A crashlooping pod still reports phase "Running", so test container
+  # readiness, not phase - otherwise a half-fixed scenario reports PASS.
+  local notready
+  notready="$(kubectl -n "$NAMESPACE" get pods \
+    -o jsonpath='{range .items[*]}{.status.phase}{.status.containerStatuses[*].ready}{"\n"}{end}' \
+    | grep -v '^Running\(true\)\{1,\}$' | grep -c . || true)"
+  local out
+  out="$(kubectl run labcheck -n "$NAMESPACE" --rm -i --restart=Never --quiet \
+    --image=curlimages/curl -- curl -s -m 5 "$CHECK_URL" 2>/dev/null | head -20 || true)"
+  echo "--- response from $CHECK_URL ---"
+  echo "${out:-<no response>}"
+  echo "--------------------------------"
+  if grep -q "$EXPECT" <<<"$out" && [[ "$notready" -eq 0 ]]; then
+    echo "PASS - app responds correctly and every pod is ready."
+  else
+    grep -q "$EXPECT" <<<"$out" \
+      && echo "PARTIAL - app responds, but $notready pod(s) are not ready." \
+      || echo "FAIL - expected to see: $EXPECT"
+  fi
+}
+
+cmd_solve()  { resolve "$1"; kubectl apply -f "$REPO/answers/$SCENARIO/solution.yaml"
+               echo; echo "Applied the known-good manifest. Explanation: $REPO/answers/$SCENARIO/README.md"; }
+cmd_stop()   { resolve "$1"; confirm "Delete namespace '$NAMESPACE'"
+               kubectl delete ns "$NAMESPACE" --wait=false; }
+cmd_reset()  { resolve "$1"; confirm "Delete and redeploy namespace '$NAMESPACE'"
+               kubectl delete ns "$NAMESPACE" --wait=true 2>/dev/null || true
+               LAB_ASSUME_YES=1 cmd_start "$1"; }
+
+case "${1:-list}" in
+  list)   cmd_list ;;
+  start|status|check|solve|stop|reset) c="$1"; shift; "cmd_$c" "${1:-}" ;;
+  *) die "unknown command '${1}'. Try: list, start, status, check, reset, solve, stop" ;;
+esac
